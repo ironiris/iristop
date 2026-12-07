@@ -2128,7 +2128,7 @@ static bool read_network_info(NetworkInfo *network) {
         char interface[64];
         unsigned long long rx_bytes = 0, tx_bytes = 0;
         int fields = sscanf(line,
-                            " %63[^:]: %llu %*s %*s %*s %*s %*s %*s %llu",
+                            " %63[^:]: %llu %*s %*s %*s %*s %*s %*s %*s %llu",
                             interface, &rx_bytes, &tx_bytes);
         if (fields != 3 || ignored_network_interface(interface)) continue;
         if (network_link_down(interface)) {
