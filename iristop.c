@@ -3304,8 +3304,18 @@ static int system_content_rows(int interface_count, bool collapsed) {
 }
 
 static void format_network_capacity(char *out, size_t size, double capacity_bps, bool valid) {
-    if (!valid) snprintf(out, size, "N/A");
-    else snprintf(out, size, "%.0fMbps", capacity_bps / 1000000.0);
+    if (!valid) {
+        snprintf(out, size, "N/A");
+    } else if (capacity_bps >= 1000000000.0) {
+        char value[32];
+        snprintf(value, sizeof(value), "%.3f", capacity_bps / 1000000000.0);
+        char *end = value + strlen(value) - 1;
+        while (end > value && *end == '0') *end-- = '\0';
+        if (*end == '.') *end = '\0';
+        snprintf(out, size, "%sGbps", value);
+    } else {
+        snprintf(out, size, "%.0fMbps", capacity_bps / 1000000.0);
+    }
 }
 
 static void format_network_line(const NetworkInterfaceInfo *interface,
@@ -3344,9 +3354,9 @@ static void format_network_line_compact(const NetworkInterfaceInfo *interface,
     bool valid = interface && interface->valid;
     bool capacity_valid = interface && interface->capacity_valid;
     bool utilization_valid = interface && interface->utilization_valid;
-    format_network_rate(capacity, sizeof(capacity),
-                        interface ? interface->capacity_bps : 0.0,
-                        capacity_valid);
+    format_network_capacity(capacity, sizeof(capacity),
+                            interface ? interface->capacity_bps : 0.0,
+                            capacity_valid);
     if (utilization_valid)
         snprintf(load, sizeof(load), "%.0f%%", interface->utilization_percent);
     else
