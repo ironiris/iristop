@@ -379,6 +379,7 @@ typedef struct {
     unsigned long long selected_start_ticks;
     char section_notice[128];
     double section_notice_until;
+    double net_permission_popup_until;
     bool kill_prompt;
     pid_t prompt_pid;
     unsigned long long prompt_start_ticks;
@@ -1227,7 +1228,6 @@ static bool selected_trace_start(void) {
     if (flags >= 0) fcntl(pipes[0], F_SETFL, flags | O_NONBLOCK);
     selected_trace_fd = pipes[0];
     selected_trace_pid = child;
-    atexit(selected_trace_stop);
     return true;
 }
 
@@ -4477,6 +4477,20 @@ static void render_screen(Screen *screen, const GpuInfo *gpus, int gpu_count,
         if (y <= section_start) y = section_start + 1;
     }
     draw_monitor_form(screen, ui);
+    if (monotonic_seconds() < ui->net_permission_popup_until) {
+        const char *lines[] = {
+            "+--------------------------------------------------------+",
+            "| NET process monitoring requires administrator access.  |",
+            "| Restart with: sudo iristop --selected-processes        |",
+            "| This message closes automatically after 5 seconds.     |",
+            "+--------------------------------------------------------+"
+        };
+        int width = (int)strlen(lines[0]);
+        int left = (screen->cols - width) / 2;
+        int top = (screen->rows - (int)ARRAY_LEN(lines)) / 2;
+        for (size_t i = 0; i < ARRAY_LEN(lines); i++)
+            screen_put_attr(screen, top + (int)i, left, lines[i], width, ATTR_RED);
+    }
     exit_prompt_row = screen->rows;
     screen_flush(screen, markers, marker_count);
     MonitorFormLayout form_layout;
@@ -4967,10 +4981,16 @@ static void dispatch_key(unsigned char key, UiState *ui, bool *paused, bool *hel
     else if (selected_processes_enabled &&
              ((key >= UI_KEY_SELECTED_DEFAULT && key <= UI_KEY_SELECTED_CPU) ||
               (key >= '0' && key <= '5'))) {
+        int requested_mode = key >= '0' && key <= '5'
+            ? key - '0' : key - UI_KEY_SELECTED_DEFAULT;
+        if (requested_mode == SELECTED_NET && geteuid() != 0) {
+            ui->net_permission_popup_until = monotonic_seconds() + 5.0;
+            return;
+        }
+        ui->net_permission_popup_until = 0.0;
         if (ui->prompt_pidfd >= 0) close(ui->prompt_pidfd);
         ui->prompt_pidfd = -1;
-        selected_process_mode = key >= '0' && key <= '5'
-            ? key - '0' : key - UI_KEY_SELECTED_DEFAULT;
+        selected_process_mode = requested_mode;
         if (selected_process_mode == SELECTED_GPU_MEM || selected_process_mode == SELECTED_GPU_UTIL)
             selected_process_mode = SELECTED_DEFAULT;
         ui->selected_pid = 0;
@@ -6811,28 +6831,6 @@ static bool selected_command_exists(const char *name) {
     return found;
 }
 
-static void selected_print_sudo_command(int argc, char **argv) {
-    fprintf(stderr, "--selected-processes requires administrator privileges.\nRun:\n  sudo --");
-    bool redacted = false;
-    for (int i = 0; i < argc; i++) {
-        const char *arg = argv[i];
-        if (i > 0 && (strcmp(argv[i - 1], "--token") == 0 ||
-                      strcmp(argv[i - 1], "-t") == 0)) {
-            arg = "<TOKEN>";
-            redacted = true;
-        } else if (strstr(arg, "://") && strchr(arg, '@')) {
-            arg = "<MONITOR_ADDRESS>";
-            redacted = true;
-        }
-        fputs(" '", stderr);
-        for (const char *p = arg; *p; p++)
-            if (*p == '\'') fputs("'\\''", stderr); else fputc(*p, stderr);
-        fputc('\'', stderr);
-    }
-    fputc('\n', stderr);
-    if (redacted) fprintf(stderr, "Replace redacted placeholders before running.\n");
-}
-
 static void usage(const char *program) {
     printf("Usage: %s [-i seconds] [-p|--port PORT] [--no-tui] [--localhost] [-t|--token TOKEN] [--monitor ADDRESS] [--no-color] [--debug-log FILE] [-a|--alternate-screen] [-r|--restore-screen] [-v|--version]\n", program);
     printf("  -i, --interval N       sample interval, default 1 second\n");
@@ -6842,7 +6840,8 @@ static void usage(const char *program) {
     printf("  -t, --token TOKEN      require an access token for the web monitor and API\n");
     printf("                         (requires --port; IRISTOP_TOKEN is also accepted)\n");
     printf("  --monitor ADDRESS      add a shared remote HTTP monitor (repeatable)\n");
-    printf("  --selected-processes   ranked local processes (root and bpftrace required)\n");
+    printf("  --selected-processes   enable ranked local processes (default in TUI)\n");
+    printf("                         NET ranking requires root and bpftrace\n");
     printf("  --no-color             disable ANSI colors\n");
     printf("  --debug-log FILE       append snapshot/render diagnostics to FILE\n");
     printf("  -a, --alternate-screen     restore the previous screen on exit\n");
@@ -6905,20 +6904,11 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (selected_processes_enabled && geteuid() != 0) {
-        selected_print_sudo_command(argc, argv);
-        return 1;
-    }
-    if (selected_processes_enabled && !selected_command_exists("bpftrace")) {
-        fprintf(stderr, "bpftrace is required. Install it using one of:\n"
-                        "  Debian/Ubuntu: sudo apt install bpftrace\n"
-                        "  RHEL/Fedora:   sudo dnf install bpftrace\n");
-        return 1;
-    }
     if (selected_processes_enabled && no_tui) {
         fprintf(stderr, "--selected-processes currently requires the TUI.\n");
         return 2;
     }
+    selected_processes_enabled = !no_tui;
     if (no_tui && !web_port) {
         fprintf(stderr, "--no-tui requires -p/--port\n");
         return 2;
@@ -6960,9 +6950,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "iristop requires an interactive terminal\n");
         return 2;
     }
-    if (selected_processes_enabled && !selected_trace_start()) {
-        fprintf(stderr, "cannot start bpftrace: %s\n", strerror(errno));
-        return 1;
+    if (selected_processes_enabled) {
+        atexit(selected_trace_stop);
+        if (geteuid() == 0) {
+            if (!selected_command_exists("bpftrace"))
+                snprintf(selected_trace_error, sizeof(selected_trace_error), "bpftrace not found; install bpftrace");
+            else if (!selected_trace_start())
+                snprintf(selected_trace_error, sizeof(selected_trace_error), "cannot start bpftrace: %s", strerror(errno));
+        }
     }
 
     char driver[96] = "N/A";
@@ -7187,6 +7182,10 @@ int main(int argc, char **argv) {
             next_clock = now + 1.0;
             needs_render = true;
         }
+        if (ui.net_permission_popup_until > 0 && now >= ui.net_permission_popup_until) {
+            ui.net_permission_popup_until = 0;
+            needs_render = true;
+        }
 
         if (!needs_render) {
             /* No metric, clock, resize or input change: leave the terminal
@@ -7219,6 +7218,8 @@ int main(int argc, char **argv) {
         }
 
         double deadline = next_sample < next_clock ? next_sample : next_clock;
+        if (ui.net_permission_popup_until > 0 && ui.net_permission_popup_until < deadline)
+            deadline = ui.net_permission_popup_until;
         double wait_seconds = deadline - monotonic_seconds();
         if (wait_seconds < 0.02) wait_seconds = 0.02;
         if (wait_seconds > 1.0) wait_seconds = 1.0;

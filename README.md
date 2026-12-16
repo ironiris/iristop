@@ -189,13 +189,13 @@ curl "http://localhost:8079/api/v1/metrics?token=토큰"
 
 ### 선택 항목별 프로세스
 
-`--selected-processes`는 관리자 권한과 `bpftrace`가 필요한 선택 기능입니다. 일반 권한으로 실행하면 관리자 권한이 필요하다는 메시지와 재실행 명령을 표시하고 종료합니다. 명령에 토큰이 있으면 보안을 위해 출력에서 가리므로 직접 다시 입력해야 합니다.
+로컬 프로세스 순위는 TUI에서 기본 활성화되며, CPU와 RAM 순위는 일반 권한으로 사용할 수 있습니다. `--selected-processes`는 기존 명령과의 호환을 위해 유지됩니다. 일반 권한으로 NET 순위를 선택하면 관리자 권한 안내가 5초 동안 표시되고 기존 화면이 유지됩니다. 프로세스별 NET 추적에는 관리자 권한과 `bpftrace`가 필요합니다.
 
 ```bash
 sudo iristop --selected-processes
 ```
 
-`bpftrace`가 없으면 자동 설치하지 않고 다음 설치 명령을 안내합니다.
+`bpftrace`가 없으면 NET 순위는 사용할 수 없지만 다른 순위는 계속 사용할 수 있습니다. 필요할 때 직접 설치하세요.
 
 ```bash
 # Debian / Ubuntu
