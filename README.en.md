@@ -13,6 +13,7 @@ A lightweight terminal dashboard for AMD/NVIDIA GPUs, system memory, processes, 
 - GPU temperature, power, memory, and utilization
 - AMD metrics prefer the ROCm (AMD SMI) API when it is detected at runtime, falling back to the existing Vulkan/sysfs path (a source that reports actual activity wins over one stuck at zero)
 - GPU process table with `GPU-MEM`, `GPU-LOAD`, `CPU-AVG`, and per-process host RAM percentage (`MEM`)
+- Optional `--selected-processes` TUI view for local process rankings by RAM, CPU, or network activity
 - RAM and SWAP usage with history graphs
 - Live disk I/O graph with a Y-axis scaled to the maximum peak measured over the last 400 seconds
 - GPU memory and utilization history graphs
@@ -24,6 +25,12 @@ A lightweight terminal dashboard for AMD/NVIDIA GPUs, system memory, processes, 
 - Optional alternate-screen mode
 
 ## Requirements
+
+`--selected-processes` requires root and `bpftrace` (`sudo apt install bpftrace` on Debian/Ubuntu or `sudo dnf install bpftrace` on RHEL/Fedora). Without the option, normal startup does not require root or `bpftrace`.
+
+In this mode, click RAM, NET, or the CPU area to show the corresponding local process ranking. Click GPU LIST or a GPU graph to return to the existing GPU process table. CPU usage follows `top`'s one-core-is-100% convention. Click a NET column header to sort by RX, TX, or total throughput. NET measures application data through TCP and IPv4 UDP kernel functions; it can differ from interface traffic and does not cover every protocol or kernel path. If tracing is unavailable, it displays `N/A`. Remote full-process rankings and the web API are not supported by this option.
+
+Ranked rows show the executable path and arguments, with recognized secrets redacted. Select a row or press `j`, then press `k` and confirm to send `SIGTERM`. The ranked view uses `pidfd` to avoid signalling a reused PID; signalling is unavailable if the kernel does not support it.
 
 ### Build time
 

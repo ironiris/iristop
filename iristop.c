@@ -30,8 +30,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -41,7 +43,7 @@
 
 #include "web_assets.h"
 
-#define IRISTOP_VERSION "0.6.1"
+#define IRISTOP_VERSION "0.7.0"
 #define GRAPH_ROWS 5
 #define CPU_GRID_STEP 5
 #define MAX_CPU_CORES 512
@@ -67,12 +69,21 @@
 #define AMD_UTIL_FDINFO 3
 #define AMD_UTIL_SOURCES 4
 #define MAX_DISK_DEVICES 128
-#define MAX_CLICK_TARGETS 64
+#define MAX_CLICK_TARGETS 1024
 #define INPUT_BUFFER_SIZE 8192
 #define UI_KEY_FOCUS_MONITOR 0x10
 #define UI_KEY_SUBMIT_MONITOR 0x11
 #define UI_KEY_FOCUS_TOKEN 0x12
 #define UI_KEY_CPU_FORMAT 0x13
+#define UI_KEY_SELECTED_DEFAULT 0x14
+#define UI_KEY_SELECTED_RAM 0x15
+#define UI_KEY_SELECTED_NET 0x16
+#define UI_KEY_SELECTED_GPU_MEM 0x17
+#define UI_KEY_SELECTED_GPU_UTIL 0x18
+#define UI_KEY_SELECTED_CPU 0x19
+#define UI_KEY_NET_SORT_RX 0x1a
+#define UI_KEY_NET_SORT_TX 0x1b
+#define UI_KEY_NET_SORT_TOTAL 0x1c
 #define UI_KEY_MOVE_SECTION_UP_BASE 0xE0
 #define UI_KEY_MOVE_SECTION_DOWN_BASE 0xF0
 
@@ -101,6 +112,13 @@ enum {
 };
 
 static bool color_enabled = true;
+static bool selected_processes_enabled = false;
+enum { SELECTED_DEFAULT, SELECTED_RAM, SELECTED_NET, SELECTED_GPU_MEM,
+       SELECTED_GPU_UTIL, SELECTED_CPU };
+static int selected_process_mode = SELECTED_DEFAULT;
+enum { NET_SORT_TOTAL, NET_SORT_RX, NET_SORT_TX };
+static int selected_net_sort = NET_SORT_TOTAL;
+static int selected_visible_rows = 0;
 static int active_web_port = 0;
 static char active_web_url[64] = "";
 static const char *web_token = NULL;
@@ -358,10 +376,13 @@ typedef struct {
     int selected_gpu;
     int selected_source_id;
     pid_t selected_pid;
+    unsigned long long selected_start_ticks;
     char section_notice[128];
     double section_notice_until;
     bool kill_prompt;
     pid_t prompt_pid;
+    unsigned long long prompt_start_ticks;
+    int prompt_pidfd;
     char notice[128];
     bool notice_error;
     ClickTarget click_targets[MAX_CLICK_TARGETS];
@@ -1116,6 +1137,242 @@ static void read_proc_command(pid_t pid, char *command, size_t size) {
         }
     }
     if (!command[0]) snprintf(command, size, "?");
+}
+
+typedef struct {
+    pid_t pid;
+    unsigned long long start_ticks, ticks, rss_kb;
+    unsigned int uid;
+    double cpu;
+    bool cpu_valid;
+    char command[4096];
+} SelectedProcess;
+
+typedef struct {
+    pid_t pid;
+    unsigned long long rx, tx, old_rx, old_tx;
+    double rx_bps, tx_bps;
+} SelectedNetwork;
+
+static SelectedProcess *selected_system = NULL;
+static size_t selected_system_count = 0;
+static double selected_system_time = 0;
+static SelectedNetwork *selected_network = NULL;
+static size_t selected_network_count = 0;
+static int selected_trace_fd = -1;
+static pid_t selected_trace_pid = -1;
+static bool selected_network_valid = false;
+static double selected_network_time = 0;
+static char selected_trace_error[256] = "";
+
+static int selected_pid_compare(const void *a, const void *b) {
+    const SelectedProcess *x = a, *y = b;
+    return (x->pid > y->pid) - (x->pid < y->pid);
+}
+
+static SelectedNetwork *selected_network_entry(pid_t pid) {
+    for (size_t i = 0; i < selected_network_count; i++)
+        if (selected_network[i].pid == pid) return &selected_network[i];
+    SelectedNetwork *items = realloc(selected_network,
+                                    (selected_network_count + 1) * sizeof(*items));
+    if (!items) return NULL;
+    selected_network = items;
+    SelectedNetwork *item = &items[selected_network_count++];
+    memset(item, 0, sizeof(*item));
+    item->pid = pid;
+    return item;
+}
+
+static int selected_network_compare(const void *a, const void *b) {
+    const SelectedNetwork *x = a, *y = b;
+    return (x->pid > y->pid) - (x->pid < y->pid);
+}
+
+static void selected_trace_stop(void) {
+    if (selected_trace_fd >= 0) close(selected_trace_fd);
+    selected_trace_fd = -1;
+    if (selected_trace_pid > 0) {
+        int status;
+        if (waitpid(selected_trace_pid, &status, WNOHANG) == 0) {
+            kill(selected_trace_pid, SIGTERM);
+            waitpid(selected_trace_pid, &status, 0);
+        }
+        selected_trace_pid = -1;
+    }
+    free(selected_system);
+    free(selected_network);
+}
+
+static bool selected_trace_start(void) {
+    static const char program[] =
+        "kretprobe:tcp_sendmsg,kretprobe:udp_sendmsg /(int32)retval > 0/ "
+        "{ @tx[pid] = sum((int32)retval); } "
+        "kretprobe:tcp_recvmsg,kretprobe:udp_recvmsg /(int32)retval > 0/ "
+        "{ @rx[pid] = sum((int32)retval); } "
+        "interval:s:1 { print(@rx); print(@tx); printf(\"IRISTOP_TICK %llu\\n\", nsecs); }";
+    int pipes[2];
+    if (pipe(pipes) != 0) return false;
+    pid_t child = fork();
+    if (child < 0) { close(pipes[0]); close(pipes[1]); return false; }
+    if (child == 0) {
+        close(pipes[0]);
+        dup2(pipes[1], STDOUT_FILENO);
+        dup2(pipes[1], STDERR_FILENO);
+        close(pipes[1]);
+        execlp("bpftrace", "bpftrace", "-q", "-B", "line", "-e", program, (char *)NULL);
+        _exit(127);
+    }
+    close(pipes[1]);
+    int flags = fcntl(pipes[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pipes[0], F_SETFL, flags | O_NONBLOCK);
+    selected_trace_fd = pipes[0];
+    selected_trace_pid = child;
+    atexit(selected_trace_stop);
+    return true;
+}
+
+static void selected_trace_read(void) {
+    static char buffer[8192];
+    static size_t used;
+    if (selected_trace_fd < 0) return;
+    for (;;) {
+        ssize_t count = read(selected_trace_fd, buffer + used, sizeof(buffer) - used - 1);
+        if (count > 0) used += (size_t)count;
+        else if (count == 0) {
+            selected_network_valid = false;
+            if (!selected_trace_error[0])
+                snprintf(selected_trace_error, sizeof(selected_trace_error), "bpftrace stopped");
+            close(selected_trace_fd);
+            selected_trace_fd = -1;
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        else if (errno == EINTR) continue;
+        else { selected_network_valid = false; break; }
+        buffer[used] = '\0';
+        char *start = buffer, *newline;
+        while ((newline = strchr(start, '\n')) != NULL) {
+            *newline = '\0';
+            long pid = 0;
+            unsigned long long bytes = 0;
+            bool rx = sscanf(start, "@rx[%ld]: %llu", &pid, &bytes) == 2;
+            bool tx = !rx && sscanf(start, "@tx[%ld]: %llu", &pid, &bytes) == 2;
+            if ((rx || tx) && pid > 0 && pid <= INT_MAX) {
+                SelectedNetwork *entry = selected_network_entry((pid_t)pid);
+                if (entry) { if (rx) entry->rx = bytes; else entry->tx = bytes; }
+            } else if (strncmp(start, "IRISTOP_TICK ", 13) == 0) {
+                unsigned long long nanos = strtoull(start + 13, NULL, 10);
+                double now = (double)nanos / 1000000000.0;
+                double elapsed = now - selected_network_time;
+                if (selected_network_time > 0 && elapsed > 0) {
+                    for (size_t i = 0; i < selected_network_count; i++) {
+                        SelectedNetwork *entry = &selected_network[i];
+                        entry->rx_bps = entry->rx >= entry->old_rx
+                            ? 8.0 * (double)(entry->rx - entry->old_rx) / elapsed : 0;
+                        entry->tx_bps = entry->tx >= entry->old_tx
+                            ? 8.0 * (double)(entry->tx - entry->old_tx) / elapsed : 0;
+                    }
+                    selected_network_valid = true;
+                }
+                for (size_t i = 0; i < selected_network_count; i++) {
+                    selected_network[i].old_rx = selected_network[i].rx;
+                    selected_network[i].old_tx = selected_network[i].tx;
+                }
+                selected_network_time = now;
+            } else if (strstr(start, "ERROR") || strstr(start, "error:")) {
+                snprintf(selected_trace_error, sizeof(selected_trace_error), "%.255s", start);
+            }
+            start = newline + 1;
+        }
+        used -= (size_t)(start - buffer);
+        memmove(buffer, start, used);
+        if (used == sizeof(buffer) - 1) used = 0;
+    }
+}
+
+static bool selected_sensitive_argument(const char *text) {
+    return strcasestr(text, "token") || strcasestr(text, "password") ||
+           strcasestr(text, "secret") || strcasestr(text, "api-key") ||
+           strcasestr(text, "api_key") || strcasestr(text, "authorization");
+}
+
+static void selected_read_command(pid_t pid, char *out, size_t size) {
+    char path[64], raw[8192], executable[PATH_MAX];
+    snprintf(path, sizeof(path), "/proc/%ld/exe", (long)pid);
+    ssize_t executable_length = readlink(path, executable, sizeof(executable) - 1);
+    if (executable_length >= 0) executable[executable_length] = '\0';
+    else executable[0] = '\0';
+    snprintf(path, sizeof(path), "/proc/%ld/cmdline", (long)pid);
+    FILE *file = fopen(path, "rb");
+    size_t length = file ? fread(raw, 1, sizeof(raw) - 1, file) : 0;
+    if (file) fclose(file);
+    out[0] = '\0';
+    if (!length) { read_proc_command(pid, out, size); return; }
+    raw[length] = '\0';
+    bool redact_next = false;
+    size_t used = 0;
+    for (size_t pos = 0; pos < length;) {
+        size_t n = strnlen(raw + pos, length - pos);
+        const char *arg = raw + pos;
+        bool sensitive = selected_sensitive_argument(arg);
+        bool flag_with_value = sensitive && arg[0] == '-' && !strchr(arg, '=');
+        const char *shown = (redact_next || (sensitive && strchr(arg, '=')) ||
+                             (strstr(arg, "://") && strchr(arg, '@'))) ? "[REDACTED]" :
+                            (pos == 0 && executable[0] ? executable : arg);
+        int written = snprintf(out + used, size - used, "%s%s", used ? " " : "", shown);
+        if (written < 0 || (size_t)written >= size - used) break;
+        used += (size_t)written;
+        redact_next = flag_with_value;
+        pos += n + 1;
+    }
+}
+
+static void selected_collect_system(void) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return;
+    SelectedProcess *previous = selected_system;
+    size_t previous_count = selected_system_count;
+    if (previous_count) qsort(previous, previous_count, sizeof(*previous), selected_pid_compare);
+    SelectedProcess *current = NULL;
+    size_t count = 0, capacity = 0;
+    double now = monotonic_seconds();
+    long ticks_per_second = sysconf(_SC_CLK_TCK);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        char *end;
+        long id = strtol(entry->d_name, &end, 10);
+        if (!entry->d_name[0] || *end || id <= 0 || id > INT_MAX) continue;
+        SelectedProcess p = {0};
+        p.pid = (pid_t)id;
+        p.uid = UINT_MAX;
+        if (!read_proc_stat(p.pid, &p.ticks, &p.start_ticks)) continue;
+        read_proc_status(p.pid, &p.uid, &p.rss_kb);
+        selected_read_command(p.pid, p.command, sizeof(p.command));
+        SelectedProcess key = {.pid = p.pid};
+        SelectedProcess *old = previous_count
+            ? bsearch(&key, previous, previous_count, sizeof(*previous), selected_pid_compare) : NULL;
+        if (old && old->start_ticks == p.start_ticks && p.ticks >= old->ticks &&
+            ticks_per_second > 0 && now > selected_system_time) {
+            p.cpu = 100.0 * (double)(p.ticks - old->ticks) /
+                    ((double)ticks_per_second * (now - selected_system_time));
+            p.cpu_valid = true;
+        }
+        if (count == capacity) {
+            size_t next = capacity ? capacity * 2 : 256;
+            SelectedProcess *grown = realloc(current, next * sizeof(*current));
+            if (!grown) { free(current); closedir(dir); return; }
+            current = grown;
+            capacity = next;
+        }
+        current[count++] = p;
+    }
+    closedir(dir);
+    free(previous);
+    selected_system = current;
+    selected_system_count = count;
+    selected_system_time = now;
+    selected_trace_read();
+    if (selected_network_count)
+        qsort(selected_network, selected_network_count, sizeof(*selected_network), selected_network_compare);
 }
 
 static bool is_iristop_command(const char *command) {
@@ -3124,6 +3381,190 @@ static void draw_processes(Screen *screen, int top, const GpuInfo *gpus, int gpu
         screen_put_attr(screen, row, 0, "No GPU processes reported by the active backend.", screen->cols, ATTR_DIM);
 }
 
+static double selected_net_rate(pid_t pid, bool rx) {
+    SelectedNetwork key = {.pid = pid};
+    SelectedNetwork *entry = selected_network_count
+        ? bsearch(&key, selected_network, selected_network_count, sizeof(*selected_network),
+                  selected_network_compare) : NULL;
+    return entry ? (rx ? entry->rx_bps : entry->tx_bps) : 0;
+}
+
+static double selected_net_sort_rate(pid_t pid) {
+    double rx = selected_net_rate(pid, true);
+    double tx = selected_net_rate(pid, false);
+    return selected_net_sort == NET_SORT_RX ? rx :
+           selected_net_sort == NET_SORT_TX ? tx : rx + tx;
+}
+
+static int selected_usage_compare(const void *a, const void *b) {
+    const SelectedProcess *x = a, *y = b;
+    double left = selected_process_mode == SELECTED_RAM ? (double)x->rss_kb :
+                  selected_process_mode == SELECTED_NET ?
+                    selected_net_sort_rate(x->pid) :
+                    x->cpu_valid ? x->cpu : -1;
+    double right = selected_process_mode == SELECTED_RAM ? (double)y->rss_kb :
+                   selected_process_mode == SELECTED_NET ?
+                    selected_net_sort_rate(y->pid) :
+                    y->cpu_valid ? y->cpu : -1;
+    if (left != right) return left > right ? -1 : 1;
+    return selected_pid_compare(a, b);
+}
+
+typedef struct {
+    const GpuInfo *gpu;
+    const ProcessInfo *process;
+} SelectedGpuRow;
+
+static void selected_draw_separators(Screen *screen, int top, int rows,
+                                     const int *columns, size_t column_count) {
+    for (int row = top; row < top + rows && row < screen->rows; row++)
+        for (size_t i = 0; i < column_count; i++)
+            if (columns[i] < screen->cols)
+                screen_put_attr(screen, row, columns[i], "|", 1, ATTR_DIM);
+}
+
+static int selected_gpu_compare(const void *a, const void *b) {
+    const SelectedGpuRow *x = a, *y = b;
+    double left = selected_process_mode == SELECTED_GPU_MEM
+        ? (x->process->gpu_memory_valid ? (double)x->process->gpu_memory : -1)
+        : (x->process->sm_valid ? x->process->sm : -1);
+    double right = selected_process_mode == SELECTED_GPU_MEM
+        ? (y->process->gpu_memory_valid ? (double)y->process->gpu_memory : -1)
+        : (y->process->sm_valid ? y->process->sm : -1);
+    if (left != right) return left > right ? -1 : 1;
+    return (x->process->pid > y->process->pid) - (x->process->pid < y->process->pid);
+}
+
+static SelectedGpuRow *selected_gpu_rows(const GpuInfo *gpus, int gpu_count, size_t *count) {
+    *count = 0;
+    for (int i = 0; i < gpu_count; i++)
+        if (gpus[i].source_id == 0) *count += gpus[i].process_count;
+    SelectedGpuRow *items = *count ? calloc(*count, sizeof(*items)) : NULL;
+    if (*count && !items) { *count = 0; return NULL; }
+    size_t n = 0;
+    for (int i = 0; i < gpu_count; i++) {
+        if (gpus[i].source_id != 0) continue;
+        for (size_t j = 0; j < gpus[i].process_count; j++)
+            items[n++] = (SelectedGpuRow){&gpus[i], &gpus[i].processes[j]};
+    }
+    if (n) qsort(items, n, sizeof(*items), selected_gpu_compare);
+    return items;
+}
+
+static void selected_highlight(Screen *screen, int row, pid_t pid, int gpu, UiState *ui) {
+    if (ui->selected_pid != pid || ui->selected_source_id != 0 ||
+        ui->selected_gpu != gpu) return;
+    for (int col = 0; col < screen->cols; col++)
+        screen->attrs[(size_t)row * (size_t)screen->cols + (size_t)col] = ATTR_SELECTED;
+    if (ui->kill_prompt && ui->prompt_pid == pid) {
+        const char prompt[] = "[ Kill? Y/N ]";
+        int left = screen->cols - (int)strlen(prompt);
+        screen_put_attr(screen, row, left, prompt, (int)strlen(prompt), ATTR_PROMPT);
+        add_click_target(ui, row, left + 8, left + 9, 'y');
+        add_click_target(ui, row, left + 10, left + 11, 'n');
+    }
+}
+
+static void draw_selected_processes(Screen *screen, int top, int rows,
+                                    const GpuInfo *gpus, int gpu_count,
+                                    const SystemInfo *system, UiState *ui) {
+    if (rows <= 0) return;
+    if (selected_process_mode == SELECTED_GPU_MEM || selected_process_mode == SELECTED_GPU_UTIL) {
+        size_t n = 0;
+        SelectedGpuRow *items = selected_gpu_rows(gpus, gpu_count, &n);
+        screen_put_attr(screen, top, 0, "GPU", 7, ATTR_CYAN_BOLD);
+        screen_put_attr(screen, top, 7, "PID", 8, ATTR_CYAN_BOLD);
+        screen_put_attr(screen, top, 15, "USER", 12, ATTR_CYAN);
+        screen_put_attr(screen, top, 27, "GPU-MEM", 11, ATTR_CYAN_BOLD);
+        screen_put_attr(screen, top, 38, "GPU-UTIL", 10, ATTR_CYAN_BOLD);
+        screen_put_attr(screen, top, 48, "COMMAND", screen->cols - 48, ATTR_CYAN);
+        for (size_t i = 0; i < n && (int)i < rows - 1; i++) {
+            const ProcessInfo *p = items[i].process;
+            char id[16], mem[32], util[32];
+            format_gpu_identifier(id, sizeof(id), items[i].gpu);
+            if (p->gpu_memory_valid) format_bytes(mem, sizeof(mem), p->gpu_memory);
+            else snprintf(mem, sizeof(mem), "N/A");
+            if (p->sm_valid) snprintf(util, sizeof(util), "%.1f%%", p->sm);
+            else snprintf(util, sizeof(util), "N/A");
+            int row = top + 1 + (int)i;
+            screen_put(screen, row, 0, id, 6);
+            screen_putf(screen, row, 7, 7, "%ld", (long)p->pid);
+            screen_put(screen, row, 15, p->user, 11);
+            screen_put(screen, row, 27, mem, 10);
+            screen_put(screen, row, 38, util, 9);
+            screen_put(screen, row, 48, p->command, screen->cols - 48);
+        }
+        const int columns[] = {6, 14, 26, 37, 47};
+        int drawn = n < (size_t)(rows - 1) ? (int)n : rows - 1;
+        selected_draw_separators(screen, top, 1 + drawn, columns, ARRAY_LEN(columns));
+        for (int i = 0; i < drawn; i++)
+            selected_highlight(screen, top + 1 + i, items[i].process->pid,
+                               items[i].gpu->index, ui);
+        free(items);
+        return;
+    }
+    if (selected_process_mode == SELECTED_NET && !selected_network_valid) {
+        screen_putf(screen, top, 0, screen->cols, "Network process data unavailable: %s",
+                    selected_trace_error[0] ? selected_trace_error : "waiting for bpftrace");
+        return;
+    }
+    if (selected_system_count)
+        qsort(selected_system, selected_system_count, sizeof(*selected_system), selected_usage_compare);
+    screen_put_attr(screen, top, 0, "PID", 9, ATTR_CYAN_BOLD);
+    screen_put_attr(screen, top, 9, "USER", 14, ATTR_CYAN);
+    bool net_view = selected_process_mode == SELECTED_NET;
+    screen_put_attr(screen, top, 23, net_view ? "RX b/s" : "CPU%", 11,
+                    !net_view || selected_net_sort == NET_SORT_RX ? ATTR_CYAN_BOLD : ATTR_CYAN);
+    screen_put_attr(screen, top, 34, net_view ? "TX b/s" : "RSS", 11,
+                    !net_view || selected_net_sort == NET_SORT_TX ? ATTR_CYAN_BOLD : ATTR_CYAN);
+    screen_put_attr(screen, top, 45, net_view ? "TOTAL b/s" : "RAM%", 11,
+                    !net_view || selected_net_sort == NET_SORT_TOTAL ? ATTR_CYAN_BOLD : ATTR_CYAN);
+    if (selected_process_mode == SELECTED_NET) {
+        add_click_target(ui, top, 23, 33, UI_KEY_NET_SORT_RX);
+        add_click_target(ui, top, 34, 44, UI_KEY_NET_SORT_TX);
+        add_click_target(ui, top, 45, 55, UI_KEY_NET_SORT_TOTAL);
+    }
+    screen_put_attr(screen, top, 56, "COMMAND", screen->cols - 56, ATTR_CYAN);
+    for (size_t i = 0; i < selected_system_count && (int)i < rows - 1; i++) {
+        const SelectedProcess *p = &selected_system[i];
+        struct passwd *pw = getpwuid((uid_t)p->uid);
+        const char *user = pw ? pw->pw_name : "?";
+        if (selected_process_mode == SELECTED_NET) {
+            double rx = selected_net_rate(p->pid, true), tx = selected_net_rate(p->pid, false);
+            char r[32], t[32], total[32];
+            format_network_rate(r, sizeof(r), rx, true);
+            format_network_rate(t, sizeof(t), tx, true);
+            format_network_rate(total, sizeof(total), rx + tx, true);
+            int row = top + 1 + (int)i;
+            screen_putf(screen, row, 0, 8, "%ld", (long)p->pid);
+            screen_put(screen, row, 9, user, 13);
+            screen_put(screen, row, 23, r, 10);
+            screen_put(screen, row, 34, t, 10);
+            screen_put(screen, row, 45, total, 10);
+            screen_put(screen, row, 56, p->command, screen->cols - 56);
+        } else {
+            char rss[32], cpu[32];
+            format_bytes(rss, sizeof(rss), p->rss_kb * 1024ULL);
+            if (p->cpu_valid) snprintf(cpu, sizeof(cpu), "%.1f%%", p->cpu);
+            else snprintf(cpu, sizeof(cpu), "N/A");
+            double mem = system->ram_total ? 100.0 * (double)p->rss_kb * 1024.0 / system->ram_total : 0;
+            int row = top + 1 + (int)i;
+            screen_putf(screen, row, 0, 8, "%ld", (long)p->pid);
+            screen_put(screen, row, 9, user, 13);
+            screen_put(screen, row, 23, cpu, 10);
+            screen_put(screen, row, 34, rss, 10);
+            screen_putf(screen, row, 45, 10, "%.1f%%", mem);
+            screen_put(screen, row, 56, p->command, screen->cols - 56);
+        }
+    }
+    const int columns[] = {8, 22, 33, 44, 55};
+    int drawn = selected_system_count < (size_t)(rows - 1)
+        ? (int)selected_system_count : rows - 1;
+    selected_draw_separators(screen, top, 1 + drawn, columns, ARRAY_LEN(columns));
+    for (int i = 0; i < drawn; i++)
+        selected_highlight(screen, top + 1 + i, selected_system[i].pid, -1, ui);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Layout and rendering                                                      */
 
@@ -3193,6 +3634,10 @@ static int dashboard_section_height(const DashboardSection *section, const UiSta
     if (section->type == SECTION_SYSTEM)
         return 1 + system_content_rows(view->network->interface_count, collapsed);
     if (section->type == SECTION_GPU_PROCESSES)
+        if (selected_processes_enabled && section->source_id == 0 &&
+            selected_process_mode != SELECTED_DEFAULT)
+            return collapsed ? 2 : 1 + selected_visible_rows;
+    if (section->type == SECTION_GPU_PROCESSES)
         return collapsed ? 2 : 2 + source_process_count(gpus, view);
     return 1;
 }
@@ -3205,6 +3650,12 @@ static bool process_at_screen_row(int y, int gpu_count, const UiState *ui,
         const DashboardSection *section = &ui->sections[s];
         int height = dashboard_section_height(section, ui, gpus, gpu_count, views, view_count);
         if (section->type == SECTION_GPU_PROCESSES && !dashboard_section_collapsed(section, ui) && row >= 2) {
+            if (selected_processes_enabled && selected_process_mode != SELECTED_DEFAULT &&
+                section->source_id == 0) {
+                if (row < height) return true;
+                row -= height;
+                continue;
+            }
             const MonitorView *view = monitor_view_by_id(views, view_count, section->source_id);
             if (view) {
                 int process_row = row - 2;
@@ -3227,8 +3678,60 @@ static bool process_at_screen_row(int y, int gpu_count, const UiState *ui,
     return false;
 }
 
+static bool selected_validate_pid(pid_t pid, unsigned long long *started) {
+    unsigned long long ticks, current;
+    for (size_t i = 0; i < selected_system_count; i++) {
+        if (selected_system[i].pid != pid) continue;
+        if (!read_proc_stat(pid, &ticks, &current) ||
+            current != selected_system[i].start_ticks) return false;
+        *started = current;
+        return true;
+    }
+    return false;
+}
+
 static void select_process_at(UiState *ui, int y, int gpu_count, const GpuInfo *gpus,
                               const MonitorView *views, int view_count) {
+    if (ui->kill_prompt) return;
+    if (selected_processes_enabled && selected_process_mode != SELECTED_DEFAULT) {
+        int row = y - 2;
+        for (size_t s = 0; s < ui->section_count; s++) {
+            const DashboardSection *section = &ui->sections[s];
+            int height = dashboard_section_height(section, ui, gpus, gpu_count, views, view_count);
+            if (section->type == SECTION_GPU_PROCESSES && section->source_id == 0 &&
+                !dashboard_section_collapsed(section, ui) && row >= 2 && row < height) {
+                size_t rank = (size_t)(row - 2);
+                pid_t pid = 0;
+                int gpu = -1;
+                if (selected_process_mode == SELECTED_GPU_MEM ||
+                    selected_process_mode == SELECTED_GPU_UTIL) {
+                    size_t count = 0;
+                    SelectedGpuRow *items = selected_gpu_rows(gpus, gpu_count, &count);
+                    if (rank < count) {
+                        pid = items[rank].process->pid;
+                        gpu = items[rank].gpu->index;
+                    }
+                    free(items);
+                } else if (selected_process_mode != SELECTED_NET || selected_network_valid) {
+                    if (selected_system_count)
+                        qsort(selected_system, selected_system_count, sizeof(*selected_system),
+                              selected_usage_compare);
+                    if (rank < selected_system_count) pid = selected_system[rank].pid;
+                }
+                unsigned long long started;
+                if (pid > 0 && selected_validate_pid(pid, &started)) {
+                    ui->selected_pid = pid;
+                    ui->selected_start_ticks = started;
+                    ui->selected_source_id = 0;
+                    ui->selected_gpu = gpu;
+                }
+                return;
+            }
+            if (row < height) return;
+            row -= height;
+        }
+        return;
+    }
     int gpu_index = -1;
     size_t process_index = 0;
     if (process_at_screen_row(y, gpu_count, ui, gpus, views, view_count,
@@ -3245,6 +3748,46 @@ static void select_process_at(UiState *ui, int y, int gpu_count, const GpuInfo *
 }
 
 static void move_process_selection(UiState *ui, const GpuInfo *gpus, int gpu_count, int direction) {
+    if (selected_processes_enabled && selected_process_mode != SELECTED_DEFAULT) {
+        size_t count = 0;
+        SelectedGpuRow *items = NULL;
+        bool gpu_view = selected_process_mode == SELECTED_GPU_MEM ||
+                        selected_process_mode == SELECTED_GPU_UTIL;
+        if (gpu_view) items = selected_gpu_rows(gpus, gpu_count, &count);
+        else if (selected_process_mode != SELECTED_NET || selected_network_valid) {
+            count = selected_system_count;
+            if (count) qsort(selected_system, count, sizeof(*selected_system), selected_usage_compare);
+        }
+        size_t visible = selected_visible_rows > 1 ? (size_t)(selected_visible_rows - 1) : 0;
+        if (count > visible) count = visible;
+        if (!count) {
+            free(items);
+            snprintf(ui->notice, sizeof(ui->notice), "No visible process is available");
+            ui->notice_error = true;
+            return;
+        }
+        size_t target = 0;
+        for (size_t i = 0; i < count; i++) {
+            pid_t pid = gpu_view ? items[i].process->pid : selected_system[i].pid;
+            int gpu = gpu_view ? items[i].gpu->index : -1;
+            if (pid == ui->selected_pid && gpu == ui->selected_gpu) {
+                target = direction > 0 && i + 1 < count ? i + 1 :
+                         direction < 0 && i > 0 ? i - 1 : i;
+                break;
+            }
+        }
+        pid_t pid = gpu_view ? items[target].process->pid : selected_system[target].pid;
+        int gpu = gpu_view ? items[target].gpu->index : -1;
+        unsigned long long started;
+        if (selected_validate_pid(pid, &started)) {
+            ui->selected_pid = pid;
+            ui->selected_start_ticks = started;
+            ui->selected_source_id = 0;
+            ui->selected_gpu = gpu;
+        }
+        free(items);
+        return;
+    }
     int total = 0;
     int current = -1;
     for (int i = 0; i < gpu_count; i++) {
@@ -3726,6 +4269,13 @@ static void dashboard_section_title(char *out, size_t size, const DashboardSecti
     }
     const char *name = section->type == SECTION_GPU ? "GPU & CPU" :
                        section->type == SECTION_SYSTEM ? "SYSTEM" : "GPU PROCESSES";
+    if (selected_processes_enabled && section->type == SECTION_GPU_PROCESSES &&
+        section->source_id == 0) {
+        static const char *names[] = {"GPU PROCESSES", "SYSTEM RAM PROCESSES",
+                                      "SYSTEM NET PROCESSES", "GPU MEMORY PROCESSES",
+                                      "GPU UTIL PROCESSES", "CPU PROCESSES"};
+        name = names[selected_process_mode];
+    }
     if (prefix[0]) snprintf(out, size, "%s(%s)", name, prefix);
     else snprintf(out, size, "%s", name);
 }
@@ -3764,6 +4314,7 @@ static void render_screen(Screen *screen, const GpuInfo *gpus, int gpu_count,
             "j            select next GPU process",
             "k / K        send SIGTERM to a selected local process",
             "r            clear graph history; c folds/unfolds only the selected section",
+            "0/1/2/3/4/5  GPU default / RAM / NET / GPU default / GPU default / CPU",
             "",
             "Remote monitors use unencrypted HTTP; do not send tokens over untrusted networks.",
         };
@@ -3803,6 +4354,11 @@ static void render_screen(Screen *screen, const GpuInfo *gpus, int gpu_count,
             add_click_target(ui, y, 0, 1, (unsigned char)(UI_KEY_MOVE_SECTION_UP_BASE + i));
         if (can_move_down)
             add_click_target(ui, y, 2, 3, (unsigned char)(UI_KEY_MOVE_SECTION_DOWN_BASE + i));
+        if (selected_processes_enabled && section->source_id == 0 &&
+            section->type == SECTION_GPU_PROCESSES)
+            add_click_target(ui, y, 5, screen->cols - 2, UI_KEY_SELECTED_DEFAULT);
+        if (selected_processes_enabled && section->type == SECTION_GPU_LIST)
+            add_click_target(ui, y, 5, screen->cols - 2, UI_KEY_SELECTED_DEFAULT);
         if ((int)i == ui->selected_section && ui->section_notice[0] &&
             monotonic_seconds() < ui->section_notice_until) {
             const char *rule_title = marked_title;
@@ -3816,6 +4372,10 @@ static void render_screen(Screen *screen, const GpuInfo *gpus, int gpu_count,
 
         if (section->type == SECTION_GPU_LIST) {
             draw_gpu_status(screen, y, gpus, gpu_count);
+            if (selected_processes_enabled) {
+                for (int row = y; row < y + 1 + gpu_count; row++)
+                    add_click_target(ui, row, 0, screen->cols, UI_KEY_SELECTED_DEFAULT);
+            }
             y += 1 + gpu_count;
             continue;
         }
@@ -3839,6 +4399,8 @@ static void render_screen(Screen *screen, const GpuInfo *gpus, int gpu_count,
                 int half = (screen->cols - 2) / 2;
                 screen_putf(screen, y, 0, half, "GPU MEM AVG(%.1f%%)", memory_average);
                 screen_putf(screen, y, half + 2, screen->cols - half - 2, "GPU UTIL AVG(%.1f%%)", gpu_average);
+                if (selected_processes_enabled && section->source_id == 0)
+                    add_click_target(ui, y, 0, screen->cols, UI_KEY_SELECTED_DEFAULT);
                 y++;
             } else {
                 int gap = 2;
@@ -3860,18 +4422,50 @@ static void render_screen(Screen *screen, const GpuInfo *gpus, int gpu_count,
                 draw_plot(screen, y, 0, left_width, view->vram_history, memory_title, NULL, NULL, true);
                 draw_plot(screen, y, gpu_left, gpu_width, view->gpu_history, gpu_title, NULL, NULL, true);
                 draw_cpu_core_grid(screen, y, cpu_left, cpu_width, view->system, ui);
+                if (selected_processes_enabled && section->source_id == 0) {
+                    for (int row = y; row < y + 2 + GRAPH_ROWS; row++) {
+                        add_click_target(ui, row, 0, left_width, UI_KEY_SELECTED_DEFAULT);
+                        add_click_target(ui, row, gpu_left, gpu_left + gpu_width, UI_KEY_SELECTED_DEFAULT);
+                        add_click_target(ui, row, cpu_left, screen->cols, UI_KEY_SELECTED_CPU);
+                    }
+                }
                 y += 2 + GRAPH_ROWS;
             }
         } else if (section->type == SECTION_SYSTEM) {
             draw_system(screen, y, view->system, view->ram_history, view->swap_history,
                         view->disk_history, view->network_history, view->disk,
                         view->network, collapsed);
+            if (selected_processes_enabled && section->source_id == 0) {
+                int panel_space = screen->cols - 6;
+                int panel_width = panel_space / 4;
+                int remainder = panel_space % 4;
+                int left_width = panel_width + (remainder > 1 ? 1 : 0);
+                int middle_width = panel_width + (remainder > 2 ? 1 : 0);
+                int disk_width = panel_width + (remainder > 0 ? 1 : 0);
+                int network_left = left_width + middle_width + disk_width + 6;
+                int height = system_content_rows(view->network->interface_count, collapsed);
+                for (int row = y; row < y + height; row++) {
+                    add_click_target(ui, row, 0, left_width, UI_KEY_SELECTED_RAM);
+                    add_click_target(ui, row, network_left, screen->cols, UI_KEY_SELECTED_NET);
+                }
+            }
             y += system_content_rows(view->network->interface_count, collapsed);
         } else if (section->type == SECTION_GPU_PROCESSES) {
             if (collapsed) {
                 screen_putf(screen, y, 0, screen->cols, "%d GPU processes",
                             source_process_count(gpus, view));
                 y++;
+            } else if (selected_processes_enabled && section->source_id == 0 &&
+                       selected_process_mode != SELECTED_DEFAULT) {
+                int reserved = 0;
+                for (size_t j = i + 1; j < ui->section_count; j++)
+                    reserved += dashboard_section_height(&ui->sections[j], ui, gpus, gpu_count,
+                                                         tui_views, tui_view_count);
+                selected_visible_rows = screen->rows - 2 - y - reserved;
+                if (selected_visible_rows < 0) selected_visible_rows = 0;
+                draw_selected_processes(screen, y, selected_visible_rows,
+                                        &gpus[view->gpu_start], view->gpu_count, view->system, ui);
+                y += selected_visible_rows;
             } else if (view->gpu_count > 0) {
                 draw_processes(screen, y, &gpus[view->gpu_start], view->gpu_count, ui);
                 y += 1 + source_process_count(gpus, view);
@@ -4192,7 +4786,20 @@ static void handle_key(unsigned char key, UiState *ui, bool *paused, bool *help_
     }
     if (ui->kill_prompt) {
         if (key == 'y' || key == 'Y') {
-            if (kill(ui->prompt_pid, SIGTERM) == 0) {
+            int result;
+            if (ui->prompt_pidfd >= 0) {
+#if defined(SYS_pidfd_send_signal)
+                result = (int)syscall(SYS_pidfd_send_signal, ui->prompt_pidfd, SIGTERM, NULL, 0);
+#else
+                errno = ENOSYS;
+                result = -1;
+#endif
+            } else {
+                result = kill(ui->prompt_pid, SIGTERM);
+            }
+            if (ui->prompt_pidfd >= 0) close(ui->prompt_pidfd);
+            ui->prompt_pidfd = -1;
+            if (result == 0) {
                 snprintf(ui->notice, sizeof(ui->notice), "SIGTERM sent to PID %ld", (long)ui->prompt_pid);
                 ui->notice_error = false;
                 ui->selected_gpu = -1;
@@ -4205,6 +4812,8 @@ static void handle_key(unsigned char key, UiState *ui, bool *paused, bool *help_
             }
             ui->kill_prompt = false;
         } else if (key == 'n' || key == 'N' || key == 0x1b) {
+            if (ui->prompt_pidfd >= 0) close(ui->prompt_pidfd);
+            ui->prompt_pidfd = -1;
             snprintf(ui->notice, sizeof(ui->notice), "Kill cancelled");
             ui->notice_error = false;
             ui->kill_prompt = false;
@@ -4278,6 +4887,30 @@ static void handle_key(unsigned char key, UiState *ui, bool *paused, bool *help_
         if (ui->selected_pid > 0 && ui->selected_source_id != 0) {
             snprintf(ui->notice, sizeof(ui->notice), "Cannot signal a remote process from this TUI");
             ui->notice_error = true;
+        } else if (ui->selected_pid > 0 &&
+                   selected_processes_enabled && selected_process_mode != SELECTED_DEFAULT) {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+            int fd = (int)syscall(SYS_pidfd_open, ui->selected_pid, 0);
+            unsigned long long ticks, started;
+            if (fd < 0) {
+                snprintf(ui->notice, sizeof(ui->notice), "Cannot open PID %ld safely: %s",
+                         (long)ui->selected_pid, strerror(errno));
+                ui->notice_error = true;
+            } else if (!read_proc_stat(ui->selected_pid, &ticks, &started) ||
+                       started != ui->selected_start_ticks) {
+                close(fd);
+                snprintf(ui->notice, sizeof(ui->notice), "Process changed or exited; select again");
+                ui->notice_error = true;
+            } else {
+                ui->prompt_pidfd = fd;
+                ui->prompt_pid = ui->selected_pid;
+                ui->prompt_start_ticks = started;
+                ui->kill_prompt = true;
+            }
+#else
+            snprintf(ui->notice, sizeof(ui->notice), "Safe process signalling is unavailable");
+            ui->notice_error = true;
+#endif
         } else if (ui->selected_pid > 0) {
             ui->prompt_pid = ui->selected_pid;
             ui->kill_prompt = true;
@@ -4325,6 +4958,26 @@ static void dispatch_key(unsigned char key, UiState *ui, bool *paused, bool *hel
     } else if (key == UI_KEY_CPU_FORMAT) {
         toggle_cpu_grid_format(ui);
     } else if (ui->monitor_prompt) handle_monitor_prompt_key(key, ui);
+    else if (selected_processes_enabled && selected_process_mode == SELECTED_NET &&
+             (key == UI_KEY_NET_SORT_RX || key == UI_KEY_NET_SORT_TX ||
+              key == UI_KEY_NET_SORT_TOTAL)) {
+        selected_net_sort = key == UI_KEY_NET_SORT_RX ? NET_SORT_RX :
+                            key == UI_KEY_NET_SORT_TX ? NET_SORT_TX : NET_SORT_TOTAL;
+    }
+    else if (selected_processes_enabled &&
+             ((key >= UI_KEY_SELECTED_DEFAULT && key <= UI_KEY_SELECTED_CPU) ||
+              (key >= '0' && key <= '5'))) {
+        if (ui->prompt_pidfd >= 0) close(ui->prompt_pidfd);
+        ui->prompt_pidfd = -1;
+        selected_process_mode = key >= '0' && key <= '5'
+            ? key - '0' : key - UI_KEY_SELECTED_DEFAULT;
+        if (selected_process_mode == SELECTED_GPU_MEM || selected_process_mode == SELECTED_GPU_UTIL)
+            selected_process_mode = SELECTED_DEFAULT;
+        ui->selected_pid = 0;
+        ui->selected_source_id = 0;
+        ui->selected_gpu = -1;
+        ui->kill_prompt = false;
+    }
     else if (key == 'q' || key == 'Q' || (key == 0x1b && !ui->kill_prompt)) *quit = true;
     else handle_key(key, ui, paused, help_visible, interval, vram, gpu, ram, swap,
                     disk, network, gpus, gpu_count);
@@ -6140,6 +6793,46 @@ static bool valid_web_token(const char *token) {
     return true;
 }
 
+static bool selected_command_exists(const char *name) {
+    const char *env = getenv("PATH");
+    char *path = strdup(env ? env : "/usr/bin:/bin");
+    if (!path) return false;
+    bool found = false;
+    char *save = NULL;
+    for (char *part = strtok_r(path, ":", &save); part; part = strtok_r(NULL, ":", &save)) {
+        char file[PATH_MAX];
+        int length = snprintf(file, sizeof(file), "%s/%s", part, name);
+        if (length > 0 && (size_t)length < sizeof(file) && access(file, X_OK) == 0) {
+            found = true;
+            break;
+        }
+    }
+    free(path);
+    return found;
+}
+
+static void selected_print_sudo_command(int argc, char **argv) {
+    fprintf(stderr, "--selected-processes requires administrator privileges.\nRun:\n  sudo --");
+    bool redacted = false;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (i > 0 && (strcmp(argv[i - 1], "--token") == 0 ||
+                      strcmp(argv[i - 1], "-t") == 0)) {
+            arg = "<TOKEN>";
+            redacted = true;
+        } else if (strstr(arg, "://") && strchr(arg, '@')) {
+            arg = "<MONITOR_ADDRESS>";
+            redacted = true;
+        }
+        fputs(" '", stderr);
+        for (const char *p = arg; *p; p++)
+            if (*p == '\'') fputs("'\\''", stderr); else fputc(*p, stderr);
+        fputc('\'', stderr);
+    }
+    fputc('\n', stderr);
+    if (redacted) fprintf(stderr, "Replace redacted placeholders before running.\n");
+}
+
 static void usage(const char *program) {
     printf("Usage: %s [-i seconds] [-p|--port PORT] [--no-tui] [--localhost] [-t|--token TOKEN] [--monitor ADDRESS] [--no-color] [--debug-log FILE] [-a|--alternate-screen] [-r|--restore-screen] [-v|--version]\n", program);
     printf("  -i, --interval N       sample interval, default 1 second\n");
@@ -6149,6 +6842,7 @@ static void usage(const char *program) {
     printf("  -t, --token TOKEN      require an access token for the web monitor and API\n");
     printf("                         (requires --port; IRISTOP_TOKEN is also accepted)\n");
     printf("  --monitor ADDRESS      add a shared remote HTTP monitor (repeatable)\n");
+    printf("  --selected-processes   ranked local processes (root and bpftrace required)\n");
     printf("  --no-color             disable ANSI colors\n");
     printf("  --debug-log FILE       append snapshot/render diagnostics to FILE\n");
     printf("  -a, --alternate-screen     restore the previous screen on exit\n");
@@ -6169,6 +6863,8 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--no-color") == 0) {
             color_enabled = false;
+        } else if (strcmp(argv[i], "--selected-processes") == 0) {
+            selected_processes_enabled = true;
         } else if (strcmp(argv[i], "--debug-log") == 0) {
             if (++i >= argc || !argv[i][0]) { usage(argv[0]); return 2; }
             debug_log_path = argv[i];
@@ -6208,6 +6904,20 @@ int main(int argc, char **argv) {
             usage(argv[0]);
             return 2;
         }
+    }
+    if (selected_processes_enabled && geteuid() != 0) {
+        selected_print_sudo_command(argc, argv);
+        return 1;
+    }
+    if (selected_processes_enabled && !selected_command_exists("bpftrace")) {
+        fprintf(stderr, "bpftrace is required. Install it using one of:\n"
+                        "  Debian/Ubuntu: sudo apt install bpftrace\n"
+                        "  RHEL/Fedora:   sudo dnf install bpftrace\n");
+        return 1;
+    }
+    if (selected_processes_enabled && no_tui) {
+        fprintf(stderr, "--selected-processes currently requires the TUI.\n");
+        return 2;
     }
     if (no_tui && !web_port) {
         fprintf(stderr, "--no-tui requires -p/--port\n");
@@ -6249,6 +6959,10 @@ int main(int argc, char **argv) {
         debug_log("startup failed: stdin/stdout is not a TTY");
         fprintf(stderr, "iristop requires an interactive terminal\n");
         return 2;
+    }
+    if (selected_processes_enabled && !selected_trace_start()) {
+        fprintf(stderr, "cannot start bpftrace: %s\n", strerror(errno));
+        return 1;
     }
 
     char driver[96] = "N/A";
@@ -6389,7 +7103,7 @@ int main(int argc, char **argv) {
     DiskInfo disk = {0};
     NetworkInfo network = {0};
     unsigned long long total_ticks = 0;
-    UiState ui = {0};
+    UiState ui = {.prompt_pidfd = -1};
     rebuild_dashboard_sections(&ui);
     build_monitor_views(&system, &disk, &network, &ram, &swap, &disk_history,
                         &network_history, &vram, &gpu_util, local_gpu_count);
@@ -6416,6 +7130,7 @@ int main(int argc, char **argv) {
             debug_log("snapshot begin");
             int result = collect_snapshot(gpus, &local_gpu_count, &system, &disk,
                                           &network, &total_ticks);
+            if (selected_processes_enabled) selected_collect_system();
             gpu_count = local_gpu_count;
             double sample_duration = monotonic_seconds() - sample_started;
             if (result != 0) {
