@@ -3545,7 +3545,7 @@ static void draw_selected_processes(Screen *screen, int top, int rows,
         } else {
             char rss[32], cpu[32];
             format_bytes(rss, sizeof(rss), p->rss_kb * 1024ULL);
-            if (p->cpu_valid) snprintf(cpu, sizeof(cpu), "%.1f%%", p->cpu);
+            if (p->cpu_valid) snprintf(cpu, sizeof(cpu), "%.1f%%", p->cpu > 100.0 ? 100.0 : p->cpu);
             else snprintf(cpu, sizeof(cpu), "N/A");
             double mem = system->ram_total ? 100.0 * (double)p->rss_kb * 1024.0 / system->ram_total : 0;
             int row = top + 1 + (int)i;
